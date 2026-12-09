@@ -1,0 +1,16 @@
+VOSK_DIR ?= $(HOME)/dev/lab_08/vosk
+CFLAGS   := -Wall -Wextra -O2 -I. -I$(VOSK_DIR)
+VOSK     := -L$(VOSK_DIR) -Wl,-rpath,$(VOSK_DIR) -lvosk
+
+ROBOT_SRC := robot_core.c target_gen.c vehicle_speed.c balance_loop.c imu.c pwm.c encoder.c bno055.c
+
+all: speech_test voice_robot
+
+speech_test: speech_test.c audio_capture.c
+	$(CC) $(CFLAGS) $^ $(VOSK) -lasound -o $@
+
+voice_robot: voice_robot.c voice_cmd.c audio_capture.c $(ROBOT_SRC)
+	$(CC) $(CFLAGS) $^ $(VOSK) -lasound -lgpiod -lpthread -lm -o $@
+
+clean:
+	rm -f speech_test voice_robot
