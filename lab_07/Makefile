@@ -1,12 +1,15 @@
 # Target executable name
-TARGET = main
+TARGET = game_controller
 
 # Compiler and optimization flags
 CC = gcc
 CFLAGS = -Wall -Wextra -O3
 
 # Standard hardware / system libraries
-LIBS = -lgpiod -lpthread -lm
+GTK4CFLAGS := $(shell pkg-config --cflags gtk4)
+GTK4LIBS   := $(shell pkg-config --libs gtk4)
+CFLAGS = -Wall -Wextra -O3 $(GTK4CFLAGS)
+LIBS   = -lgpiod -lpthread -lm $(GTK4LIBS)
 
 # Automatically find all .c files in the current directory
 SRCS = $(wildcard *.c)

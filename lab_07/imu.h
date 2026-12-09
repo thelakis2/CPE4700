@@ -1,8 +1,10 @@
-#ifndef LAB07_IMU_H
-#define LAB07_IMU_H
+#ifndef IMU_H
+#define IMU_H
 
-int imu_open_device(void);
-int imu_pitch(double *degrees);
-void imu_close_device(void);
+int imu_init();
+double get_imu_roll();
+double get_imu_pitch();
+double get_imu_heading();
+void imu_cleanup();
 
 #endif
