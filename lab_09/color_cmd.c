@@ -1,6 +1,6 @@
 #include "color_cmd.h"
 
-#define PERCENT_THRESHOLD 8.0
+#define PERCENT_THRESHOLD 4.0
 #define CONFIRM_FRAMES 3
 #define FORWARD_SPEED 0.25
 

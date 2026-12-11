@@ -256,11 +256,11 @@ long encoder_get_count(int encoder_id)
     return (long)atomic_load(&encoder_count[encoder_id]);
 }
 
-int encoder_cleanup()
+void encoder_cleanup()
 {
     pthread_join(thread_id[0], NULL);
     pthread_join(thread_id[1], NULL);
     gpiod_chip_close(chip);
 
-    return EXIT_SUCCESS;
+    return;
 }

@@ -1,4 +1,5 @@
 #include <stdio.h>
+#include <stdlib.h>
 #include <math.h>
 #include <stdatomic.h>
 #include <stdbool.h>
@@ -131,11 +132,10 @@ void balance_loop_step(unsigned int loop_count)
 {
     (void)loop_count;
 
-    /* Read sensors */
-    double pitch = get_imu_pitch();     /* degrees */
-    double rpm0 = encoder_get_speed(0); /* RPM */
-    double rpm1 = encoder_get_speed(1); /* RPM */
-    double tilt = pitch - 180.0; /* degrees, 180 = upright, 0 = upside down */
+    double pitch = get_imu_pitch();
+    double rpm0 = encoder_get_speed(0);
+    double rpm1 = encoder_get_speed(1);
+    double tilt = pitch - 180.0;
 
     if (tilt > 180.0)
         tilt -= 360.0;
@@ -167,13 +167,13 @@ void balance_loop_step(unsigned int loop_count)
     }
     derivative = -tilt_rate;
 
-    double dt = t_now - last_step_t;   /* real time since the last step */
+    double dt = t_now - last_step_t;
     last_step_t = t_now;
-    if (dt > 0.01)                     /* ignore one-off long gaps */
+    if (dt > 0.01)
         dt = 0.01;
     integral += error * dt;
     if (ki_now > 0.0) {
-        integral = fmax(fmin(integral, MAX_DUTY / ki_now), -MAX_DUTY / ki_now); /* anti-windup */
+        integral = fmax(fmin(integral, MAX_DUTY / ki_now), -MAX_DUTY / ki_now);
     } else {
         integral = 0.0;
     }
@@ -193,7 +193,7 @@ void balance_loop_step(unsigned int loop_count)
     double u_left = deadband_comp(u - u_steer);
     double u_right = deadband_comp(u + u_steer);
 
-    float duty0 = -(float)u_left;
+    float duty0 = (float)u_left;
     float duty1 = (float)u_right;
 
     if (duty0 > MAX_DUTY)
@@ -215,7 +215,7 @@ void balance_loop_step(unsigned int loop_count)
     last_status.pitch_target_deg = theta_target;
     last_status.error_deg = error;
     last_status.pid_output = u;
-    last_status.left_pwm = -duty0;
+    last_status.left_pwm = duty0;
     last_status.right_pwm = duty1;
     last_status.fallen = fallen;
 
@@ -223,7 +223,7 @@ void balance_loop_step(unsigned int loop_count)
     if (log_file != NULL && time_ms >= next_log_ms) {
         fprintf(log_file, "%ld,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%.4f,%.4f,%.4f\n",
                 time_ms, cmd_target_speed, cmd_measured_speed, tilt, theta_target,
-                error, u, -duty0, duty1, kp_now, ki_now, kd_now);
+                error, u, duty0, duty1, kp_now, ki_now, kd_now);
         next_log_ms += 20;
         if (next_log_ms % 1000 == 0)
             fflush(log_file);

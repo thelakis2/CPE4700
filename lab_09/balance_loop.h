@@ -4,7 +4,6 @@
 #include <stdbool.h>
 #include <stdatomic.h>
 
-/* Untuned defaults. Set nonzero Ki and Kd to enable all PID terms. */
 #define DEFAULT_KP 0.010
 #define DEFAULT_KI 0.000
 #define DEFAULT_KD 0.000
@@ -34,7 +33,8 @@ void balance_loop_cleanup(void);
 void balance_loop_set_gains(double kp, double ki, double kd);
 void balance_loop_get_gains(double *kp, double *ki, double *kd);
 void balance_loop_enable(bool enabled);
-void balance_loop_set_command(double pitch_target_deg, double u_steer, double target_speed, double measured_speed);
+void balance_loop_set_command(double pitch_target_deg, double u_steer,
+                              double target_speed, double measured_speed);
 void balance_loop_get_status(balance_status_t *status);
 
-#endif /* BALANCE_LOOP_H */
+#endif

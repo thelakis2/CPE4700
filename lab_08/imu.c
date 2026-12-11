@@ -5,6 +5,7 @@
  */
 
 #include <stdio.h>
+#include <math.h>
 #include <unistd.h>
 
 #include "bno055.h"
@@ -42,7 +43,7 @@ double get_imu_roll()
         return e.roll;
     }
     fprintf(stderr, "Failed to read IMU data\n");
-    return 0.0; // Return a default value or handle the error as needed
+    return NAN; // Report failed sensor read
 }
 
 double get_imu_pitch()
@@ -54,7 +55,7 @@ double get_imu_pitch()
         return e.pitch;
     }
     fprintf(stderr, "Failed to read IMU data\n");
-    return 0.0; // Return a default value or handle the error as needed
+    return NAN; // Report failed sensor read
 }
 
 double get_imu_heading()
@@ -66,7 +67,7 @@ double get_imu_heading()
         return e.heading;
     }
     fprintf(stderr, "Failed to read IMU data\n");
-    return 0.0; // Return a default value or handle the error as needed
+    return NAN; // Report failed sensor read
 }
 
 void imu_cleanup(void)

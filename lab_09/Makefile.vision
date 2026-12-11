@@ -1,0 +1,11 @@
+CFLAGS := -Wall -Wextra -O2 -I. $(shell pkg-config --cflags gstreamer-app-1.0)
+LIBS   := $(shell pkg-config --libs gstreamer-app-1.0) -lgpiod -lpthread -lm
+
+SRC := vision_robot.c vision.c color_cmd.c robot_core.c target_gen.c vehicle_speed.c \
+       balance_loop.c imu.c bno055.c pwm.c encoder.c
+
+vision_robot: $(SRC)
+	$(CC) $(CFLAGS) $^ $(LIBS) -o $@
+
+clean:
+	rm -f vision_robot

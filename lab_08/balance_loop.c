@@ -1,21 +1,34 @@
-#include <stdio.h>
+#define _POSIX_C_SOURCE 200809L
+
 #include <math.h>
-#include <stdatomic.h>
-#include <stdbool.h>
+#include <pthread.h>
+#include <stdio.h>
 #include <time.h>
 
-#include "imu.h"
-#include "encoder.h"
-#include "pwm.h"
 #include "balance_loop.h"
+#include "encoder.h"
+#include "imu.h"
+#include "pwm.h"
 
-#define MAX_DUTY 0.75f
-#define D_TAU 0.015
-#define SPEED_FF 0.008
+#ifndef MOTOR0_SIGN
+#define MOTOR0_SIGN 1.0
+#endif
+#ifndef MOTOR1_SIGN
+#define MOTOR1_SIGN 1.0
+#endif
+#ifndef COUNTS_PER_REV
+#define COUNTS_PER_REV 700.0
+#endif
+#ifndef TARGET_PITCH_DEG
+#define TARGET_PITCH_DEG 180.0
+#endif
 
-#define USE_DEADBAND 1
-#define DEADBAND 0.03
-#define DB_FADE 0.01
+#define MAX_DUTY             0.75
+#define TILT_LIMIT_DEG       30.0
+#define NOMINAL_DT_SECONDS   0.001
+#define MAX_DT_SECONDS       0.020
+#define RPM_WINDOW_SECONDS   0.050
+#define DERIVATIVE_FILTER_TAU 0.020
 
 _Atomic double g_pitch_deg;
 _Atomic double g_motor_rpm[2];
@@ -26,214 +39,243 @@ _Atomic double g_kd;
 _Atomic bool g_enabled;
 _Atomic bool g_fault;
 
-static double kp = 0.1;
-static double ki = 0.1;
-static double kd = 0.004;
+typedef struct {
+    double kp;
+    double ki;
+    double kd;
+    unsigned long revision;
+} gains_t;
 
-static double integral = 0.0;
-static double derivative = 0.0;
+typedef struct {
+    double integral_duty;
+    double filtered_derivative;
+    double previous_pitch;
+    bool derivative_valid;
+    bool timing_valid;
+    struct timespec previous_time;
+    struct timespec rpm_start;
+    long previous_counts[2];
+    unsigned long applied_revision;
+} controller_state_t;
 
-static double tilt_rate = 0.0;
-static double last_tilt = 0.0;
-static double last_tilt_t = 0.0;
-static int have_tilt = 0;
-static double last_step_t = 0.0;
+static pthread_mutex_t gain_mutex = PTHREAD_MUTEX_INITIALIZER;
+static gains_t gains = { DEFAULT_KP, DEFAULT_KI, DEFAULT_KD, 0 };
+static controller_state_t state;
 
-static double cmd_pitch_target = 1.7;
-static double cmd_u_steer = 0.0;
-static double cmd_target_speed = 0.0;
-static double cmd_measured_speed = 0.0;
-static balance_status_t last_status;
-
-static FILE *log_file = NULL;
-static double log_t0 = 0.0;
-static long next_log_ms = 20;
-
-static double now_s(void) {
-    struct timespec ts;
-    clock_gettime(CLOCK_MONOTONIC, &ts);
-    return ts.tv_sec + ts.tv_nsec * 1e-9;
+static double elapsed_seconds(struct timespec start, struct timespec end)
+{
+    return (double)(end.tv_sec - start.tv_sec)
+         + (double)(end.tv_nsec - start.tv_nsec) / 1e9;
 }
 
-void balance_loop_set_command(double pitch_target_deg, double u_steer, double target_speed, double measured_speed)
+static double clamp_duty(double duty)
 {
-    cmd_pitch_target = pitch_target_deg;
-    cmd_u_steer = u_steer;
-    cmd_target_speed = target_speed;
-    cmd_measured_speed = measured_speed;
+    if (duty > MAX_DUTY) {
+        return MAX_DUTY;
+    }
+    if (duty < -MAX_DUTY) {
+        return -MAX_DUTY;
+    }
+    return duty;
 }
 
-void balance_loop_get_status(balance_status_t *status)
+static gains_t read_gains(void)
 {
-    if (status != NULL) {
-        *status = last_status;
+    pthread_mutex_lock(&gain_mutex);
+    gains_t snapshot = gains;
+    pthread_mutex_unlock(&gain_mutex);
+    return snapshot;
+}
+
+static void reset_pid_state(void)
+{
+    state.integral_duty = 0.0;
+    state.filtered_derivative = 0.0;
+    state.derivative_valid = false;
+}
+
+static void command_motors(double command)
+{
+    const double motor_signs[2] = { MOTOR0_SIGN, MOTOR1_SIGN };
+
+    for (int motor = 0; motor < 2; ++motor) {
+        double duty = clamp_duty(command * motor_signs[motor]);
+        pwm_set_duty(motor, (float)duty);
+        atomic_store(&g_duty[motor], duty);
     }
 }
 
-static double deadband_comp(double u)
+static void report_fault(const char *reason, double pitch, double dt)
 {
-    if (!USE_DEADBAND || u == 0.0) {
-        return u;
+    if (!atomic_load(&g_fault)) {
+        fprintf(stderr, "BALANCE FAULT: %s; pitch=%.3f deg, dt=%.3f ms\n",
+                reason, pitch, dt * 1000.0);
     }
-    double fade = fmin(fabs(u) / DB_FADE, 1.0);
-    return u + (u > 0.0 ? DEADBAND : -DEADBAND) * fade;
+    atomic_store(&g_fault, true);
+    atomic_store(&g_enabled, false);
+    reset_pid_state();
+    state.timing_valid = false;
+    command_motors(0.0);
 }
 
-void balance_loop_set_gains(double new_kp, double new_ki, double new_kd)
+static void update_rpm(struct timespec now)
 {
-    kp = new_kp;
-    ki = new_ki;
-    kd = new_kd;
+    double duration = elapsed_seconds(state.rpm_start, now);
+    if (duration < RPM_WINDOW_SECONDS) {
+        return;
+    }
 
+    for (int motor = 0; motor < 2; ++motor) {
+        long count = encoder_get_count(motor);
+        double count_change = (double)(count - state.previous_counts[motor]);
+        double rpm = count_change * 60.0 / (COUNTS_PER_REV * duration);
+
+        atomic_store(&g_motor_rpm[motor], rpm);
+        state.previous_counts[motor] = count;
+    }
+    state.rpm_start = now;
+}
+
+void balance_loop_set_gains(double kp, double ki, double kd)
+{
+    if (!isfinite(kp) || !isfinite(ki) || !isfinite(kd) ||
+        kp < 0.0 || ki < 0.0 || kd < 0.0) {
+        return;
+    }
+
+    pthread_mutex_lock(&gain_mutex);
+    if (gains.kp != kp || gains.ki != ki || gains.kd != kd) {
+        gains.kp = kp;
+        gains.ki = ki;
+        gains.kd = kd;
+        ++gains.revision;
+    }
     atomic_store(&g_kp, kp);
     atomic_store(&g_ki, ki);
     atomic_store(&g_kd, kd);
+    pthread_mutex_unlock(&gain_mutex);
 }
 
-void balance_loop_get_gains(double *out_kp, double *out_ki, double *out_kd)
+void balance_loop_get_gains(double *kp, double *ki, double *kd)
 {
-    if (out_kp != NULL) *out_kp = atomic_load(&g_kp);
-    if (out_ki != NULL) *out_ki = atomic_load(&g_ki);
-    if (out_kd != NULL) *out_kd = atomic_load(&g_kd);
+    gains_t current = read_gains();
+    *kp = current.kp;
+    *ki = current.ki;
+    *kd = current.kd;
 }
 
 void balance_loop_enable(bool enabled)
 {
+    if (enabled) {
+        atomic_store(&g_fault, false);
+    }
     atomic_store(&g_enabled, enabled);
 }
 
 void balance_loop_init(void)
 {
-    integral = 0.0;
-    have_tilt = 0;
-    tilt_rate = 0.0;
-    last_step_t = now_s();
+    state = (controller_state_t){0};
+    atomic_store(&g_enabled, false);
+    atomic_store(&g_fault, false);
+    balance_loop_set_gains(DEFAULT_KP, DEFAULT_KI, DEFAULT_KD);
+    state.applied_revision = read_gains().revision;
 
-    atomic_store(&g_kp, kp);
-    atomic_store(&g_ki, ki);
-    atomic_store(&g_kd, kd);
-
-    char name[64];
-    time_t now = time(NULL);
-    strftime(name, sizeof(name), "log_%Y%m%d_%H%M%S.csv", localtime(&now));
-    log_file = fopen(name, "w");
-    if (log_file != NULL) {
-        fprintf(log_file, "time_ms,target_speed,measured_speed,pitch_deg,pitch_target_deg,"
-                          "error_deg,pid_output,left_pwm,right_pwm,kp,ki,kd\n");
-        printf("Logging to %s\n", name);
+    for (int motor = 0; motor < 2; ++motor) {
+        state.previous_counts[motor] = encoder_get_count(motor);
+        atomic_store(&g_motor_rpm[motor], 0.0);
     }
-    printf("Starting gains: Kp %.3f  Ki %.3f  Kd %.3f\n", kp, ki, kd);
-    log_t0 = now_s();
-    next_log_ms = 20;
+    if (clock_gettime(CLOCK_MONOTONIC, &state.rpm_start) != 0) {
+        report_fault("clock initialization failed", NAN, 0.0);
+        return;
+    }
+    command_motors(0.0);
 }
 
 void balance_loop_step(unsigned int loop_count)
 {
     (void)loop_count;
+    struct timespec now;
 
-    /* Read sensors */
-    double pitch = get_imu_pitch();     /* degrees */
-    double rpm0 = encoder_get_speed(0); /* RPM */
-    double rpm1 = encoder_get_speed(1); /* RPM */
-    double tilt = pitch - 180.0; /* degrees, 180 = upright, 0 = upside down */
-
-    if (tilt > 180.0)
-        tilt -= 360.0;
-    else if (tilt < -180.0)
-        tilt += 360.0;
-
-    atomic_store(&g_pitch_deg, tilt);
-    atomic_store(&g_motor_rpm[0], rpm0);
-    atomic_store(&g_motor_rpm[1], rpm1);
-
-    double theta_target = cmd_pitch_target;
-    double error = theta_target - tilt;
-
-    double kp_now = atomic_load(&g_kp);
-    double ki_now = atomic_load(&g_ki);
-    double kd_now = atomic_load(&g_kd);
-
-    double t_now = now_s();
-    if (!have_tilt) {
-        last_tilt = tilt;
-        last_tilt_t = t_now;
-        have_tilt = 1;
-    } else if (tilt != last_tilt || t_now - last_tilt_t > 0.02) {
-        double span = t_now - last_tilt_t;
-        double raw_rate = (tilt - last_tilt) / span;
-        tilt_rate += span / (D_TAU + span) * (raw_rate - tilt_rate);
-        last_tilt = tilt;
-        last_tilt_t = t_now;
-    }
-    derivative = -tilt_rate;
-
-    double dt = t_now - last_step_t;   /* real time since the last step */
-    last_step_t = t_now;
-    if (dt > 0.01)                     /* ignore one-off long gaps */
-        dt = 0.01;
-    integral += error * dt;
-    if (ki_now > 0.0) {
-        integral = fmax(fmin(integral, MAX_DUTY / ki_now), -MAX_DUTY / ki_now); /* anti-windup */
-    } else {
-        integral = 0.0;
+    if (clock_gettime(CLOCK_MONOTONIC, &now) != 0) {
+        report_fault("clock read failed", NAN, 0.0);
+        return;
     }
 
-    double u = kp_now*error + ki_now*integral + kd_now*derivative;
-    u += SPEED_FF * cmd_measured_speed;
-    double u_steer = cmd_u_steer;
-    int fallen = 0;
+    double pitch = get_imu_pitch();
+    atomic_store(&g_pitch_deg, pitch);
+    update_rpm(now);
 
-    if (fabs(error) > 8.0) {
-        u = 0.0;
-        integral = 0.0;
-        u_steer = 0.0;
-        fallen = 1;
+    double dt = state.timing_valid
+              ? elapsed_seconds(state.previous_time, now)
+              : NOMINAL_DT_SECONDS;
+    double relative_pitch = remainder(pitch - TARGET_PITCH_DEG, 360.0);
+
+    if (!isfinite(pitch)) {
+        report_fault("invalid IMU pitch", pitch, dt);
+        return;
+    }
+    if (fabs(relative_pitch) > TILT_LIMIT_DEG) {
+        report_fault("tilt exceeds 30 degrees from upright", pitch, dt);
+        return;
+    }
+    if (dt <= 0.0 || dt > MAX_DT_SECONDS) {
+        report_fault("control timing outside limits", pitch, dt);
+        return;
     }
 
-    double u_left = deadband_comp(u - u_steer);
-    double u_right = deadband_comp(u + u_steer);
-
-    float duty0 = -(float)u_left;
-    float duty1 = (float)u_right;
-
-    if (duty0 > MAX_DUTY)
-        duty0 = MAX_DUTY;
-    if (duty0 < -MAX_DUTY)
-        duty0 = -MAX_DUTY;
-    if (duty1 > MAX_DUTY)
-        duty1 = MAX_DUTY;
-    if (duty1 < -MAX_DUTY)
-        duty1 = -MAX_DUTY;
-
-    pwm_set_duty(0, duty0);
-    pwm_set_duty(1, duty1);
-
-    atomic_store(&g_duty[0], (double)duty0);
-    atomic_store(&g_duty[1], (double)duty1);
-
-    last_status.pitch_deg = tilt;
-    last_status.pitch_target_deg = theta_target;
-    last_status.error_deg = error;
-    last_status.pid_output = u;
-    last_status.left_pwm = -duty0;
-    last_status.right_pwm = duty1;
-    last_status.fallen = fallen;
-
-    long time_ms = (long)((now_s() - log_t0) * 1000.0);
-    if (log_file != NULL && time_ms >= next_log_ms) {
-        fprintf(log_file, "%ld,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%.4f,%.4f,%.4f\n",
-                time_ms, cmd_target_speed, cmd_measured_speed, tilt, theta_target,
-                error, u, -duty0, duty1, kp_now, ki_now, kd_now);
-        next_log_ms += 20;
-        if (next_log_ms % 1000 == 0)
-            fflush(log_file);
+    state.previous_time = now;
+    state.timing_valid = true;
+    if (!atomic_load(&g_enabled)) {
+        reset_pid_state();
+        command_motors(0.0);
+        return;
     }
+
+    gains_t current = read_gains();
+    if (current.revision != state.applied_revision) {
+        reset_pid_state();
+        state.applied_revision = current.revision;
+    }
+
+    /* Derivative on measurement: for a fixed target, d(error)/dt = -d(pitch)/dt.
+     * Wrap pitch changes to avoid an artificial jump at +/-180 degrees. */
+    double raw_derivative = 0.0;
+    if (state.derivative_valid) {
+        double pitch_change = remainder(pitch - state.previous_pitch, 360.0);
+        raw_derivative = -pitch_change / dt;
+    }
+    state.previous_pitch = pitch;
+    state.derivative_valid = true;
+
+    double alpha = dt / (DERIVATIVE_FILTER_TAU + dt);
+    state.filtered_derivative += alpha *
+        (raw_derivative - state.filtered_derivative);
+
+    double error = -relative_pitch;
+    double proportional = current.kp * error;
+    double derivative = current.kd * state.filtered_derivative;
+    if (current.ki == 0.0) {
+        state.integral_duty = 0.0;
+    }
+
+    double increment = current.ki * error * dt;
+    double candidate_integral = clamp_duty(state.integral_duty + increment);
+    double candidate_output = proportional + candidate_integral + derivative;
+
+    bool within_limits = fabs(candidate_output) <= MAX_DUTY;
+    bool reducing_high_saturation = candidate_output > MAX_DUTY && increment < 0.0;
+    bool reducing_low_saturation = candidate_output < -MAX_DUTY && increment > 0.0;
+    if (within_limits || reducing_high_saturation || reducing_low_saturation) {
+        state.integral_duty = candidate_integral;
+    }
+
+    double command = clamp_duty(proportional + state.integral_duty + derivative);
+    command_motors(command);
 }
 
 void balance_loop_cleanup(void)
 {
-    if (log_file != NULL) {
-        fclose(log_file);
-        log_file = NULL;
-    }
+    atomic_store(&g_enabled, false);
+    reset_pid_state();
+    command_motors(0.0);
 }

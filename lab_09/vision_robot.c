@@ -27,6 +27,8 @@ static void log_tick(void *ctx)
     long ms = (long)((now_s() - lg->t0) * 1000.0);
     if (lg->file == NULL || ms < lg->next_ms)
         return;
+    if (ms - lg->next_ms > 100)
+        lg->next_ms = ms;
 
     vision_result_t vis;
     robot_state_t goal;

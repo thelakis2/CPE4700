@@ -1,15 +1,12 @@
 # Target executable name
-TARGET = vision_robot
+TARGET = main
 
 # Compiler and optimization flags
 CC = gcc
 CFLAGS = -Wall -Wextra -O3
 
 # Standard hardware / system libraries
-GTK4CFLAGS := $(shell pkg-config --cflags gtk4)
-GTK4LIBS   := $(shell pkg-config --libs gtk4)
-CFLAGS = -Wall -Wextra -O3 $(GTK4CFLAGS)
-LIBS   = -lgpiod -lpthread -lm $(GTK4LIBS)
+LIBS = -lgpiod -lpthread -lm
 
 # Automatically find all .c files in the current directory
 SRCS = $(wildcard *.c)
